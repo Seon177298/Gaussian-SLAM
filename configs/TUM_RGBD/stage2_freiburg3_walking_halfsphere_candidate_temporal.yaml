@@ -1,0 +1,8 @@
+inherit_from: /home/ada6k4_01/project/slam/research_repos/Gaussian-SLAM/configs/TUM_RGBD/stage2_freiburg3_walking_halfsphere_base.yaml
+
+data:
+  output_path: /home/ada6k4_01/project/slam/research_repos/Gaussian-SLAM/output/TUM_RGBD/stage2/f3_walking_halfsphere/candidate_temporal
+
+global_consistency:
+  candidate_source: temporal
+  top_k: 5

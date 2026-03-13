@@ -1,0 +1,65 @@
+inherit_from: /home/ada6k4_01/project/slam/research_repos/Gaussian-SLAM/configs/TUM_RGBD/tum_rgbd.yaml
+
+project_name: "Gaussian_SLAM_stage2_f3_walking_halfsphere"
+use_wandb: False
+frame_limit: 350
+
+data:
+  input_path: /home/ada6k4_01/project/slam/WildGS-SLAM/datasets/TUM_RGBD/rgbd_dataset_freiburg3_walking_halfsphere
+  output_path: /home/ada6k4_01/project/slam/research_repos/Gaussian-SLAM/output/TUM_RGBD/stage2/f3_walking_halfsphere/base
+  scene_name: stage2_f3_walking_halfsphere
+
+mapping:
+  new_submap_every: 10
+  map_every: 1
+  iterations: 2
+  new_submap_iterations: 2
+  new_submap_points_num: 4000
+  new_submap_gradient_points_num: 1000
+  new_frame_sample_size: 1000
+  new_points_radius: 0.0001
+  current_view_opt_iterations: 0.2
+  alpha_thre: 0.6
+  pruning_thre: 0.5
+  submap_using_motion_heuristic: False
+
+tracking:
+  gt_camera: False
+  odometry_type: const_speed
+  iterations: 20
+  w_color_loss: 0.6
+  cam_rot_lr: 0.002
+  cam_trans_lr: 0.01
+  help_camera_initialization: False
+  init_err_ratio: 5
+  odometer_method: hybrid
+  filter_alpha: False
+  filter_outlier_depth: False
+  alpha_thre: 0.98
+  soft_alpha: True
+  mask_invalid_depth: True
+
+cam:
+  H: 480
+  W: 640
+  fx: 535.4
+  fy: 539.2
+  cx: 320.1
+  cy: 247.6
+  depth_scale: 5000.0
+  crop_edge: 8
+
+global_consistency:
+  mode: log_only
+  candidate_source: hybrid
+  top_k: 5
+  min_submap_gap: 2
+  max_anchor_distance: 10.0
+  min_overlap_ratio: 0.05
+  overlap_weight: 0.7
+  score_threshold: 0.3
+  min_fitness: 0.25
+  icp_distance_threshold: 0.2
+  max_points: 3000
+  apply_policy: score_threshold_v1
+  save_corrections: true

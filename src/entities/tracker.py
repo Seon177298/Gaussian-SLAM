@@ -1,5 +1,9 @@
+from __future__ import annotations
+
 """ This module includes the Mapper class, which is responsible scene mapping: Paper Section 3.4  """
 from argparse import ArgumentParser
+import time
+from typing import Optional
 
 import numpy as np
 import torch
@@ -7,6 +11,7 @@ import torch.nn.functional as F
 import torchvision
 from scipy.spatial.transform import Rotation as R
 
+from src.entities.analysis_store import rotation_delta_degrees, summarize_boolean_mask, summarize_numeric_array
 from src.entities.arguments import OptimizationParams
 from src.entities.losses import l1_loss
 from src.entities.gaussian_model import GaussianModel
@@ -16,6 +21,7 @@ from src.entities.visual_odometer import VisualOdometer
 from src.utils.gaussian_model_utils import build_rotation
 from src.utils.tracker_utils import (compute_camera_opt_params,
                                      extrapolate_poses, multiply_quaternions,
+                                     _as_quat_compat,
                                      transformation_to_quaternion)
 from src.utils.utils import (get_render_settings, np2torch,
                              render_gaussian_model, torch2np)
@@ -103,9 +109,10 @@ class Tracker(object):
         color_loss = color_loss.sum()
         depth_loss = depth_loss.sum()
 
-        return color_loss, depth_loss, rendered_color, rendered_depth, alpha_mask
+        return color_loss, depth_loss, rendered_color, rendered_depth, alpha_mask, render_dict["alpha"], tracking_mask
 
-    def track(self, frame_id: int, gaussian_model: GaussianModel, prev_c2ws: np.ndarray) -> np.ndarray:
+    def track(self, frame_id: int, gaussian_model: GaussianModel, prev_c2ws: np.ndarray,
+              map_state_id: Optional[int] = None) -> np.ndarray:
         """
         Updates the camera pose estimation for the current frame based on the provided image and depth, using either ground truth poses,
         constant speed assumption, or visual odometry.
@@ -117,20 +124,70 @@ class Tracker(object):
             The updated camera-to-world transformation matrix for the current frame.
         """
         _, image, depth, gt_c2w = self.dataset[frame_id]
+        tracking_start_time = time.perf_counter()
+        odometer_time = 0.0
 
         if (self.help_camera_initialization or self.odometry_type == "odometer") and self.odometer.last_rgbd is None:
             _, last_image, last_depth, _ = self.dataset[frame_id - 1]
             self.odometer.update_last_rgbd(last_image, last_depth)
 
+        init_c2w = gt_c2w.copy()
+        last_c2w = prev_c2ws[-1]
+        valid_depth = depth[depth > 0.0]
+        zero_depth_ratio = float(1.0 - (valid_depth.size / depth.size)) if depth.size > 0 else 0.0
+        gt_color = self.transform(image).cuda()
+        gt_depth = np2torch(depth, "cuda")
+        depth_mask = gt_depth > 0.0
         if self.odometry_type == "gt":
+            self.logger.log_frame_metrics({
+                "frame_id": frame_id,
+                "map_state_id": map_state_id,
+                "tracking_skipped": True,
+                "odometry_type": self.odometry_type,
+                "valid_depth_ratio": float(depth_mask.float().mean().item()),
+                "valid_depth_stats": summarize_numeric_array(valid_depth),
+                "zero_depth_ratio": zero_depth_ratio,
+                "timing": {
+                    "track_total_s": float(time.perf_counter() - tracking_start_time),
+                    "odometer_s": 0.0,
+                    "optimizer_s": 0.0,
+                },
+                "decision": {
+                    "tracking_skipped": True,
+                    "init_mode": "gt",
+                    "used_odometer_reinit": False,
+                    "doubled_iterations": False,
+                },
+                "quality": {
+                    "valid_depth": summarize_numeric_array(valid_depth),
+                    "tracking_mask": None,
+                    "alpha_mask": None,
+                    "rendered_depth_coverage": None,
+                },
+                "pose": {
+                    "init_to_prev_translation": float(np.linalg.norm(gt_c2w[:3, 3] - last_c2w[:3, 3])),
+                    "init_to_prev_rotation_deg": rotation_delta_degrees(last_c2w, gt_c2w),
+                    "init_to_gt_translation": 0.0,
+                    "init_to_gt_rotation_deg": 0.0,
+                    "final_to_gt_translation": 0.0,
+                    "final_to_gt_rotation_deg": 0.0,
+                    "init_to_final_translation": 0.0,
+                    "init_to_final_rotation_deg": 0.0,
+                },
+                "residuals": {
+                    "depth": None,
+                    "rgb": None,
+                    "alpha_values": None,
+                },
+            })
             return gt_c2w
         elif self.odometry_type == "const_speed":
             init_c2w = extrapolate_poses(prev_c2ws[1:])
         elif self.odometry_type == "odometer":
+            odometer_start = time.perf_counter()
             odometer_rel = self.odometer.estimate_rel_pose(image, depth)
+            odometer_time += time.perf_counter() - odometer_start
             init_c2w = prev_c2ws[-1] @ odometer_rel
-
-        last_c2w = prev_c2ws[-1]
         last_w2c = np.linalg.inv(last_c2w)
         init_rel = init_c2w @ np.linalg.inv(last_c2w)
         init_rel_w2c = np.linalg.inv(init_rel)
@@ -140,18 +197,18 @@ class Tracker(object):
         opt_cam_rot, opt_cam_trans = compute_camera_opt_params(init_rel_w2c)
         gaussian_model.training_setup_camera(opt_cam_rot, opt_cam_trans, self.config)
 
-        gt_color = self.transform(image).cuda()
-        gt_depth = np2torch(depth, "cuda")
-        depth_mask = gt_depth > 0.0
         gt_trans = np2torch(gt_c2w[:3, 3])
-        gt_quat = np2torch(R.from_matrix(gt_c2w[:3, :3]).as_quat(canonical=True)[[3, 0, 1, 2]])
+        gt_quat = np2torch(_as_quat_compat(R.from_matrix(gt_c2w[:3, :3]))[[3, 0, 1, 2]])
         num_iters = self.config["iterations"]
         current_min_loss = float("inf")
+        used_odometer_reinit = False
+        best_w2c = torch.eye(4)
+        optimizer_start_time = time.perf_counter()
 
         print(f"\nTracking frame {frame_id}")
         # Initial loss check
-        color_loss, depth_loss, _, _, _ = self.compute_losses(gaussian_model, render_settings, opt_cam_rot,
-                                                              opt_cam_trans, gt_color, gt_depth, depth_mask)
+        color_loss, depth_loss, _, _, _, _, _ = self.compute_losses(gaussian_model, render_settings, opt_cam_rot,
+                                                                    opt_cam_trans, gt_color, gt_depth, depth_mask)
         if len(self.frame_color_loss) > 0 and (
             color_loss.item() > self.init_err_ratio * np.median(self.frame_color_loss)
             or depth_loss.item() > self.init_err_ratio * np.median(self.frame_depth_loss)
@@ -161,7 +218,9 @@ class Tracker(object):
             if self.help_camera_initialization and self.odometry_type != "odometer":
                 _, last_image, last_depth, _ = self.dataset[frame_id - 1]
                 self.odometer.update_last_rgbd(last_image, last_depth)
+                odometer_start = time.perf_counter()
                 odometer_rel = self.odometer.estimate_rel_pose(image, depth)
+                odometer_time += time.perf_counter() - odometer_start
                 init_c2w = last_c2w @ odometer_rel
                 init_rel = init_c2w @ np.linalg.inv(last_c2w)
                 init_rel_w2c = np.linalg.inv(init_rel)
@@ -169,10 +228,11 @@ class Tracker(object):
                 gaussian_model.training_setup_camera(opt_cam_rot, opt_cam_trans, self.config)
                 render_settings = get_render_settings(
                     self.dataset.width, self.dataset.height, self.dataset.intrinsics, last_w2c)
+                used_odometer_reinit = True
                 print(f"re-init with odometer for frame {frame_id}")
 
         for iter in range(num_iters):
-            color_loss, depth_loss, _, _, _, = self.compute_losses(
+            color_loss, depth_loss, rendered_color, rendered_depth, alpha_mask, alpha_values, tracking_mask = self.compute_losses(
                 gaussian_model, render_settings, opt_cam_rot, opt_cam_trans, gt_color, gt_depth, depth_mask)
 
             total_loss = (self.w_color_loss * color_loss + (1 - self.w_color_loss) * depth_loss)
@@ -202,9 +262,77 @@ class Tracker(object):
                 if iter == num_iters - 1:
                     self.frame_color_loss.append(color_loss.item())
                     self.frame_depth_loss.append(depth_loss.item())
+                    final_c2w = torch.inverse(cur_w2c)
+                    depth_residual = torch.abs(rendered_depth.squeeze(0) - gt_depth)[depth_mask]
+                    rgb_residual = torch.abs(rendered_color - gt_color)[:, depth_mask]
+                    rendered_depth_coverage = summarize_boolean_mask((rendered_depth.squeeze(0) > 0).detach())
+                    tracking_mask_summary = summarize_boolean_mask(tracking_mask.squeeze(0))
+                    optimizer_time = time.perf_counter() - optimizer_start_time
+                    odometer_diagnostics = dict(self.odometer.last_diagnostics)
                     self.logger.log_tracking_iteration(
                         frame_id, cur_cam, gt_quat, gt_trans, total_loss, color_loss, depth_loss, iter, num_iters,
                         wandb_output=True, print_output=True)
+                    self.logger.log_frame_metrics({
+                        "frame_id": frame_id,
+                        "map_state_id": map_state_id,
+                        "tracking_skipped": False,
+                        "tracking_iterations": num_iters,
+                        "doubled_iterations": bool(num_iters > self.config["iterations"]),
+                        "used_odometer_reinit": used_odometer_reinit,
+                        "odometry_type": self.odometry_type,
+                        "valid_depth_ratio": float(depth_mask.float().mean().item()),
+                        "valid_depth_stats": summarize_numeric_array(valid_depth),
+                        "zero_depth_ratio": zero_depth_ratio,
+                        "color_loss": float(color_loss.item()),
+                        "depth_loss": float(depth_loss.item()),
+                        "total_loss": float(total_loss.item()),
+                        "best_total_loss": float(current_min_loss),
+                        "frame_color_loss_median": float(np.median(self.frame_color_loss)) if self.frame_color_loss else None,
+                        "frame_depth_loss_median": float(np.median(self.frame_depth_loss)) if self.frame_depth_loss else None,
+                        "depth_residual": summarize_numeric_array(depth_residual),
+                        "rgb_residual": summarize_numeric_array(rgb_residual),
+                        "alpha_mask": summarize_boolean_mask(alpha_mask),
+                        "alpha_values": summarize_numeric_array(alpha_values.squeeze(0)),
+                        "init_to_gt_translation": float(np.linalg.norm(init_c2w[:3, 3] - gt_c2w[:3, 3])),
+                        "init_to_gt_rotation_deg": rotation_delta_degrees(init_c2w, gt_c2w),
+                        "final_to_gt_translation": float(np.linalg.norm(torch2np(final_c2w)[:3, 3] - gt_c2w[:3, 3])),
+                        "final_to_gt_rotation_deg": rotation_delta_degrees(torch2np(final_c2w), gt_c2w),
+                        "timing": {
+                            "track_total_s": float(time.perf_counter() - tracking_start_time),
+                            "odometer_s": float(odometer_time),
+                            "optimizer_s": float(optimizer_time),
+                        },
+                        "decision": {
+                            "tracking_skipped": False,
+                            "init_mode": self.odometry_type,
+                            "used_odometer_reinit": used_odometer_reinit,
+                            "doubled_iterations": bool(num_iters > self.config["iterations"]),
+                            "odometer_diagnostics": odometer_diagnostics,
+                        },
+                        "quality": {
+                            "valid_depth": summarize_numeric_array(valid_depth),
+                            "tracking_mask": tracking_mask_summary,
+                            "alpha_mask": summarize_boolean_mask(alpha_mask),
+                            "rendered_depth_coverage": rendered_depth_coverage,
+                        },
+                        "pose": {
+                            "init_to_prev_translation": float(np.linalg.norm(init_c2w[:3, 3] - last_c2w[:3, 3])),
+                            "init_to_prev_rotation_deg": rotation_delta_degrees(last_c2w, init_c2w),
+                            "init_to_gt_translation": float(np.linalg.norm(init_c2w[:3, 3] - gt_c2w[:3, 3])),
+                            "init_to_gt_rotation_deg": rotation_delta_degrees(init_c2w, gt_c2w),
+                            "final_to_prev_translation": float(np.linalg.norm(torch2np(final_c2w)[:3, 3] - last_c2w[:3, 3])),
+                            "final_to_prev_rotation_deg": rotation_delta_degrees(last_c2w, torch2np(final_c2w)),
+                            "final_to_gt_translation": float(np.linalg.norm(torch2np(final_c2w)[:3, 3] - gt_c2w[:3, 3])),
+                            "final_to_gt_rotation_deg": rotation_delta_degrees(torch2np(final_c2w), gt_c2w),
+                            "init_to_final_translation": float(np.linalg.norm(torch2np(final_c2w)[:3, 3] - init_c2w[:3, 3])),
+                            "init_to_final_rotation_deg": rotation_delta_degrees(init_c2w, torch2np(final_c2w)),
+                        },
+                        "residuals": {
+                            "depth": summarize_numeric_array(depth_residual),
+                            "rgb": summarize_numeric_array(rgb_residual),
+                            "alpha_values": summarize_numeric_array(alpha_values.squeeze(0)),
+                        },
+                    })
                 elif iter % 20 == 0:
                     self.logger.log_tracking_iteration(
                         frame_id, cur_cam, gt_quat, gt_trans, total_loss, color_loss, depth_loss, iter, num_iters,

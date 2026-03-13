@@ -38,10 +38,18 @@ def get_args():
     parser.add_argument('--seed', type=int)
     parser.add_argument('--submap_using_motion_heuristic', action='store_true')
     parser.add_argument('--new_submap_points_num', type=int)
+    parser.add_argument('--global_consistency_mode', type=str)
+    parser.add_argument('--global_consistency_min_submap_gap', type=int)
+    parser.add_argument('--global_consistency_top_k', type=int)
+    parser.add_argument('--global_consistency_max_anchor_distance', type=float)
+    parser.add_argument('--global_consistency_score_threshold', type=float)
+    parser.add_argument('--global_consistency_min_fitness', type=float)
+    parser.add_argument('--global_consistency_icp_distance_threshold', type=float)
     return parser.parse_args()
 
 
 def update_config_with_args(config, args):
+    config.setdefault("global_consistency", {})
     if args.input_path:
         config["data"]["input_path"] = args.input_path
     if args.output_path:
@@ -82,6 +90,20 @@ def update_config_with_args(config, args):
         config["mapping"]["new_submap_points_num"] = args.new_submap_points_num
     if args.track_cam_trans_lr:
         config["tracking"]["cam_trans_lr"] = args.track_cam_trans_lr
+    if args.global_consistency_mode:
+        config["global_consistency"]["mode"] = args.global_consistency_mode
+    if args.global_consistency_min_submap_gap is not None:
+        config["global_consistency"]["min_submap_gap"] = args.global_consistency_min_submap_gap
+    if args.global_consistency_top_k is not None:
+        config["global_consistency"]["top_k"] = args.global_consistency_top_k
+    if args.global_consistency_max_anchor_distance is not None:
+        config["global_consistency"]["max_anchor_distance"] = args.global_consistency_max_anchor_distance
+    if args.global_consistency_score_threshold is not None:
+        config["global_consistency"]["score_threshold"] = args.global_consistency_score_threshold
+    if args.global_consistency_min_fitness is not None:
+        config["global_consistency"]["min_fitness"] = args.global_consistency_min_fitness
+    if args.global_consistency_icp_distance_threshold is not None:
+        config["global_consistency"]["icp_distance_threshold"] = args.global_consistency_icp_distance_threshold
     return config
 
 

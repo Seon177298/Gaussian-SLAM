@@ -205,12 +205,15 @@ def compute_new_points_ids(frustum_points: torch.Tensor, new_pts: torch.Tensor,
     """
     if frustum_points.shape[0] == 0:
         return torch.arange(new_pts.shape[0])
-    if device == "cpu":
+    use_cpu_index = device == "cpu" or not hasattr(faiss, "index_cpu_to_gpu")
+    if use_cpu_index:
         pts_index = faiss.IndexFlatL2(3)
+        index_device = "cpu"
     else:
         pts_index = faiss.index_cpu_to_gpu(faiss.StandardGpuResources(), 0, faiss.IndexFlatL2(3))
-    frustum_points = frustum_points.to(device)
-    new_pts = new_pts.to(device)
+        index_device = device
+    frustum_points = frustum_points.to(index_device)
+    new_pts = new_pts.to(index_device)
     pts_index.add(frustum_points)
 
     split_pos = torch.split(new_pts, 65535, dim=0)

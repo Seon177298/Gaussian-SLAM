@@ -1,0 +1,6 @@
+inherit_from: /home/ada6k4_01/project/slam/research_repos/Gaussian-SLAM/configs/TUM_RGBD/stage2_freiburg3_walking_halfsphere_policy_motion.yaml
+
+frame_limit: 120
+
+data:
+  output_path: /home/ada6k4_01/project/slam/research_repos/Gaussian-SLAM/output/TUM_RGBD/stage2/f3_walking_halfsphere/policy_motion_firstpair

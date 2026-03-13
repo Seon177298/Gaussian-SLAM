@@ -1,0 +1,34 @@
+inherit_from: /home/ada6k4_01/project/slam/research_repos/Gaussian-SLAM/configs/TUM_RGBD/stage2_freiburg3_walking_halfsphere_policy_motion.yaml
+
+project_name: "Gaussian_SLAM_stage2_f3_walking_halfsphere_reliability_v1"
+
+data:
+  output_path: /home/ada6k4_01/project/slam/research_repos/Gaussian-SLAM/output/TUM_RGBD/stage2/f3_walking_halfsphere/reliability_v1
+
+global_consistency:
+  mode: log_only
+  candidate_source: aabb_overlap
+  decision_mode: reliability_v1
+  top_k: 5
+  min_submap_gap: 2
+  max_anchor_distance: 10.0
+  min_overlap_ratio: 0.05
+  overlap_weight: 0.7
+  score_threshold: 0.3
+  min_fitness: 0.25
+  icp_distance_threshold: 0.2
+  max_points: 3000
+  apply_policy: reliability_v1
+  save_corrections: true
+  reliability_score_threshold: 0.58
+  reliability_margin_threshold: 0.08
+  reliability_min_overlap_for_accept: 0.30
+  reliability_max_anchor_distance_for_accept: 3.0
+  reliability_rmse_cap: 0.15
+  reliability_fitness_cap: 0.30
+  reliability_weights:
+    overlap: 0.35
+    fitness: 0.30
+    rmse: 0.15
+    anchor: 0.10
+    motion: 0.10

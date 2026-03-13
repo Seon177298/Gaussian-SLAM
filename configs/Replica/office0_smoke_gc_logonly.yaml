@@ -1,0 +1,53 @@
+inherit_from: /home/ada6k4_01/project/slam/research_repos/Gaussian-SLAM/configs/Replica/replica.yaml
+
+project_name: "Gaussian_SLAM_replica_office0_smoke_gc"
+use_wandb: False
+frame_limit: 8
+
+data:
+  scene_name: office0
+  input_path: /home/ada6k4_01/project/slam/cvpr_option1/week2/smoke_data/Replica/office0
+  output_path: /home/ada6k4_01/project/slam/research_repos/Gaussian-SLAM/output/Replica/office0_smoke_gc_logonly
+
+mapping:
+  new_submap_every: 1
+  map_every: 1
+  iterations: 2
+  new_submap_iterations: 2
+  new_submap_points_num: 2000
+  new_submap_gradient_points_num: 500
+  new_frame_sample_size: 500
+  current_view_opt_iterations: 0.2
+  submap_using_motion_heuristic: False
+
+tracking:
+  gt_camera: True
+  odometry_type: gt
+  iterations: 4
+  w_color_loss: 0.8
+  cam_rot_lr: 0.0005
+  cam_trans_lr: 0.002
+
+cam:
+  H: 64
+  W: 64
+  fx: 60.0
+  fy: 60.0
+  cx: 31.5
+  cy: 31.5
+  depth_scale: 1000.0
+
+global_consistency:
+  mode: log_only
+  candidate_source: aabb_overlap
+  top_k: 2
+  min_submap_gap: 2
+  max_anchor_distance: 10.0
+  min_overlap_ratio: 0.05
+  overlap_weight: 0.7
+  score_threshold: 0.3
+  min_fitness: 0.25
+  icp_distance_threshold: 0.2
+  max_points: 3000
+  apply_policy: score_threshold_v1
+  save_corrections: true

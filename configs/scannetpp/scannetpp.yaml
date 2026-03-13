@@ -35,3 +35,15 @@ tracking:
 cam:
   crop_edge: 0
   depth_scale: 1000.0
+global_consistency:
+  mode: off
+  candidate_source: temporal
+  top_k: 3
+  min_submap_gap: 2
+  max_anchor_distance: 3.0
+  score_threshold: 0.3
+  min_fitness: 0.25
+  icp_distance_threshold: 0.2
+  max_points: 3000
+  apply_policy: score_threshold_v1
+  save_corrections: true

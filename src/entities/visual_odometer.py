@@ -26,6 +26,11 @@ class VisualOdometer(object):
         self.max_depth = 10.0
         self.depth_scale = 1.0
         self.last_rgbd = None
+        self.last_diagnostics = {
+            "fitness": None,
+            "inlier_rmse": None,
+            "method": method_name,
+        }
 
     def setup_method(self, method_name: str) -> None:
         """ Sets up the odometry computation method based on the provided method name.
@@ -66,6 +71,11 @@ class VisualOdometer(object):
             self.last_rgbd, rgbd, self.intrinsics, o3c.Tensor(init_transform),
             self.depth_scale, self.max_depth, self.criteria_list, self.method)
         self.last_rgbd = rgbd.clone()
+        self.last_diagnostics = {
+            "fitness": float(rel_transform.fitness),
+            "inlier_rmse": float(rel_transform.inlier_rmse),
+            "method": str(self.method),
+        }
 
         # Adjust for the coordinate system difference
         rel_transform = rel_transform.transformation.cpu().numpy()

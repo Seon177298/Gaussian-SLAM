@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 """ This module includes the Mapper class, which is responsible scene mapping: Paragraph 3.2  """
 import time
 from argparse import ArgumentParser
@@ -6,6 +8,7 @@ import numpy as np
 import torch
 import torchvision
 
+from src.entities.analysis_store import summarize_boolean_mask, summarize_gaussian_params, summarize_numeric_array
 from src.entities.arguments import OptimizationParams
 from src.entities.datasets import TUM_RGBD, BaseDataset, ScanNet
 from src.entities.gaussian_model import GaussianModel
@@ -45,7 +48,7 @@ class Mapper(object):
         self.opt = OptimizationParams(ArgumentParser(description="Training script parameters"))
         self.keyframes = []
 
-    def compute_seeding_mask(self, gaussian_model: GaussianModel, keyframe: dict, new_submap: bool) -> np.ndarray:
+    def compute_seeding_mask(self, gaussian_model: GaussianModel, keyframe: dict, new_submap: bool) -> tuple[np.ndarray, dict]:
         """
         Computes a binary mask to identify regions within a keyframe where new Gaussian models should be seeded
         based on alpha masks or color gradient
@@ -57,9 +60,17 @@ class Mapper(object):
             np.ndarray: A binary mask of shpae (H, W) indicates regions suitable for seeding new 3D Gaussian models
         """
         seeding_mask = None
+        seeding_stats = {
+            "new_submap": bool(new_submap),
+            "edge_mask": None,
+            "alpha_undercoverage": None,
+            "depth_error_mask": None,
+            "depth_error": None,
+        }
         if new_submap:
             color_for_mask = (torch2np(keyframe["color"].permute(1, 2, 0)) * 255).astype(np.uint8)
             seeding_mask = geometric_edge_mask(color_for_mask, RGB=True)
+            seeding_stats["edge_mask"] = summarize_boolean_mask(seeding_mask > 0)
         else:
             render_dict = render_gaussian_model(gaussian_model, keyframe["render_settings"])
             alpha_mask = (render_dict["alpha"] < self.alpha_thre)
@@ -68,10 +79,14 @@ class Mapper(object):
             depth_error_mask = (render_dict["depth"] > gt_depth_tensor) * (depth_error > 40 * depth_error.median())
             seeding_mask = alpha_mask | depth_error_mask
             seeding_mask = torch2np(seeding_mask[0])
-        return seeding_mask
+            seeding_stats["alpha_undercoverage"] = summarize_boolean_mask(alpha_mask.squeeze(0))
+            seeding_stats["depth_error_mask"] = summarize_boolean_mask(depth_error_mask.squeeze(0))
+            seeding_stats["depth_error"] = summarize_numeric_array(depth_error.squeeze(0)[gt_depth_tensor.squeeze(0) > 0])
+        return seeding_mask, seeding_stats
 
     def seed_new_gaussians(self, gt_color: np.ndarray, gt_depth: np.ndarray, intrinsics: np.ndarray,
-                           estimate_c2w: np.ndarray, seeding_mask: np.ndarray, is_new_submap: bool) -> np.ndarray:
+                           estimate_c2w: np.ndarray, seeding_mask: np.ndarray,
+                           is_new_submap: bool) -> tuple[np.ndarray, dict]:
         """
         Seeds means for the new 3D Gaussian based on ground truth color and depth, camera intrinsics,
         estimated camera-to-world transformation, a seeding mask, and a flag indicating whether this is a new submap.
@@ -90,6 +105,11 @@ class Mapper(object):
         flat_gt_depth = gt_depth.flatten()
         non_zero_depth_mask = flat_gt_depth > 0.  # need filter if zero depth pixels in gt_depth
         valid_ids = np.flatnonzero(seeding_mask)
+        sampling_stats = {
+            "total_seed_candidates": int(pts.shape[0]),
+            "mask_positive_count": int(valid_ids.shape[0]),
+            "is_new_submap": bool(is_new_submap),
+        }
         if is_new_submap:
             if self.new_submap_points_num < 0:
                 uniform_ids = np.arange(pts.shape[0])
@@ -99,13 +119,19 @@ class Mapper(object):
             combined_ids = np.concatenate((uniform_ids, gradient_ids))
             combined_ids = np.concatenate((combined_ids, valid_ids))
             sample_ids = np.unique(combined_ids)
+            sampling_stats["uniform_sample_count"] = int(uniform_ids.shape[0])
+            sampling_stats["gradient_sample_count"] = int(gradient_ids.shape[0])
         else:
             if self.new_frame_sample_size < 0 or len(valid_ids) < self.new_frame_sample_size:
                 sample_ids = valid_ids
             else:
                 sample_ids = np.random.choice(valid_ids, size=self.new_frame_sample_size, replace=False)
+            sampling_stats["uniform_sample_count"] = None
+            sampling_stats["gradient_sample_count"] = None
         sample_ids = sample_ids[non_zero_depth_mask[sample_ids]]
-        return pts[sample_ids, :].astype(np.float32)
+        sampling_stats["sampled_point_count"] = int(sample_ids.shape[0])
+        sampling_stats["non_zero_depth_sample_ratio"] = float(sample_ids.shape[0] / max(1, valid_ids.shape[0])) if valid_ids.shape[0] > 0 else 0.0
+        return pts[sample_ids, :].astype(np.float32), sampling_stats
 
     def optimize_submap(self, keyframes: list, gaussian_model: GaussianModel, iterations: int = 100) -> dict:
         """
@@ -122,6 +148,13 @@ class Mapper(object):
 
         iteration = 0
         losses_dict = {}
+        optimization_stats = {
+            "pruned_points_mid": 0,
+            "pruned_points_final": 0,
+            "sampled_keyframe_counts": {},
+            "loss_curve": [],
+            "keyframes_in_window": int(len(keyframes)),
+        }
 
         current_frame_iters = self.current_view_opt_iterations * iterations
         distribution = compute_opt_views_distribution(len(keyframes), iterations, current_frame_iters)
@@ -131,6 +164,9 @@ class Mapper(object):
             keyframe_id = np.random.choice(np.arange(len(keyframes)), p=distribution)
 
             frame_id, keyframe = keyframes[keyframe_id]
+            optimization_stats["sampled_keyframe_counts"][str(frame_id)] = (
+                optimization_stats["sampled_keyframe_counts"].get(str(frame_id), 0) + 1
+            )
             render_pkg = render_gaussian_model(gaussian_model, keyframe["render_settings"])
 
             image, depth = render_pkg["color"], render_pkg["depth"]
@@ -149,13 +185,27 @@ class Mapper(object):
             losses_dict[frame_id] = {"color_loss": color_loss.item(),
                                      "depth_loss": depth_loss.item(),
                                      "total_loss": total_loss.item()}
+            optimization_stats["loss_curve"].append({
+                "iteration": int(iteration),
+                "frame_id": int(frame_id),
+                "color_loss": float(color_loss.item()),
+                "depth_loss": float(depth_loss.item()),
+                "total_loss": float(total_loss.item()),
+                "reg_loss": float(reg_loss.item()),
+            })
 
             with torch.no_grad():
 
                 if iteration == iterations // 2 or iteration == iterations:
+                    pre_prune_size = gaussian_model.get_size()
                     prune_mask = (gaussian_model.get_opacity()
                                   < self.pruning_thre).squeeze()
                     gaussian_model.prune_points(prune_mask)
+                    pruned_points = int(pre_prune_size - gaussian_model.get_size())
+                    if iteration == iterations // 2:
+                        optimization_stats["pruned_points_mid"] += pruned_points
+                    if iteration == iterations:
+                        optimization_stats["pruned_points_final"] += pruned_points
 
                 # Optimizer step
                 if iteration < iterations:
@@ -166,10 +216,11 @@ class Mapper(object):
         optimization_time = time.time() - start_time
         losses_dict["optimization_time"] = optimization_time
         losses_dict["optimization_iter_time"] = optimization_time / iterations
+        losses_dict["optimization_stats"] = optimization_stats
         return losses_dict
 
     def grow_submap(self, gt_depth: np.ndarray, estimate_c2w: np.ndarray, gaussian_model: GaussianModel,
-                    pts: np.ndarray, filter_cloud: bool) -> int:
+                    pts: np.ndarray, filter_cloud: bool) -> dict:
         """
         Expands the submap by integrating new points from the current keyframe
         Args:
@@ -189,17 +240,27 @@ class Mapper(object):
         new_pts_ids = compute_new_points_ids(gaussian_points[reused_pts_ids], np2torch(pts[:, :3]).contiguous(),
                                              radius=self.new_points_radius, device="cuda")
         new_pts_ids = torch2np(new_pts_ids)
+        points_before_filter = int(new_pts_ids.shape[0])
+        points_after_filter = points_before_filter
         if new_pts_ids.shape[0] > 0:
             cloud_to_add = np2ptcloud(pts[new_pts_ids, :3], pts[new_pts_ids, 3:] / 255.0)
             if filter_cloud:
                 cloud_to_add, _ = cloud_to_add.remove_statistical_outlier(nb_neighbors=40, std_ratio=2.0)
+                points_after_filter = int(np.asarray(cloud_to_add.points).shape[0])
             gaussian_model.add_points(cloud_to_add)
         gaussian_model._features_dc.requires_grad = False
         gaussian_model._features_rest.requires_grad = False
         print("Gaussian model size", gaussian_model.get_size())
-        return new_pts_ids.shape[0]
+        return {
+            "new_points_added": int(points_after_filter),
+            "new_points_before_filter": int(points_before_filter),
+            "reused_points_in_frustum": int(reused_pts_ids.shape[0]),
+            "filter_cloud": bool(filter_cloud),
+            "filtered_out_points": int(points_before_filter - points_after_filter),
+        }
 
-    def map(self, frame_id: int, estimate_c2w: np.ndarray, gaussian_model: GaussianModel, is_new_submap: bool) -> dict:
+    def map(self, frame_id: int, estimate_c2w: np.ndarray, gaussian_model: GaussianModel,
+            is_new_submap: bool, submap_id: int | None = None) -> dict:
         """ Calls out the mapping process described in paragraph 3.2
         The process goes as follows: seed new gaussians -> add to the submap -> optimize the submap
         Args:
@@ -221,20 +282,26 @@ class Mapper(object):
             "render_settings": get_render_settings(
                 self.dataset.width, self.dataset.height, self.dataset.intrinsics, estimate_w2c)}
 
-        seeding_mask = self.compute_seeding_mask(gaussian_model, keyframe, is_new_submap)
-        pts = self.seed_new_gaussians(
+        total_start_time = time.perf_counter()
+        seeding_start_time = time.perf_counter()
+        seeding_mask, seeding_stats = self.compute_seeding_mask(gaussian_model, keyframe, is_new_submap)
+        pts, seeding_sampling_stats = self.seed_new_gaussians(
             gt_color, gt_depth, self.dataset.intrinsics, estimate_c2w, seeding_mask, is_new_submap)
+        seeding_time = time.perf_counter() - seeding_start_time
 
         filter_cloud = isinstance(self.dataset, (TUM_RGBD, ScanNet)) and not is_new_submap
 
-        new_pts_num = self.grow_submap(gt_depth, estimate_c2w, gaussian_model, pts, filter_cloud)
+        grow_start_time = time.perf_counter()
+        grow_stats = self.grow_submap(gt_depth, estimate_c2w, gaussian_model, pts, filter_cloud)
+        grow_time = time.perf_counter() - grow_start_time
+        new_pts_num = grow_stats["new_points_added"]
 
         max_iterations = self.iterations
         if is_new_submap:
             max_iterations = self.new_submap_iterations
-        start_time = time.time()
+        optimize_start_time = time.perf_counter()
         opt_dict = self.optimize_submap([(frame_id, keyframe)] + self.keyframes, gaussian_model, max_iterations)
-        optimization_time = time.time() - start_time
+        optimization_time = time.perf_counter() - optimize_start_time
         print("Optimization time: ", optimization_time)
 
         self.keyframes.append((frame_id, keyframe))
@@ -245,6 +312,14 @@ class Mapper(object):
             image_vis, depth_vis = render_pkg_vis["color"], render_pkg_vis["depth"]
             psnr_value = calc_psnr(image_vis, keyframe["color"]).mean().item()
             opt_dict["psnr_render"] = psnr_value
+            current_color_loss = ((1.0 - self.opt.lambda_dssim) * l1_loss(
+                image_vis, keyframe["color"]
+            ) + self.opt.lambda_dssim * (1.0 - ssim(image_vis, keyframe["color"])))
+            current_depth_loss = l1_loss(
+                depth_vis[:, keyframe["depth"] > 0],
+                keyframe["depth"][keyframe["depth"] > 0],
+            )
+            current_total_loss = current_color_loss + current_depth_loss
             print(f"PSNR this frame: {psnr_value}")
             self.logger.vis_mapping_iteration(
                 frame_id, max_iterations,
@@ -257,4 +332,55 @@ class Mapper(object):
         # Log the mapping numbers for the current frame
         self.logger.log_mapping_iteration(frame_id, new_pts_num, gaussian_model.get_size(),
                                           optimization_time/max_iterations, opt_dict)
+        depth_valid_mask = keyframe["depth"] > 0
+        depth_residual = torch.abs(depth_vis.squeeze(0) - keyframe["depth"])[depth_valid_mask]
+        rgb_residual = torch.abs(image_vis - keyframe["color"])[:, depth_valid_mask]
+        keyframe_metrics = {
+            "frame_id": frame_id,
+            "map_state_id": submap_id,
+            "submap_id": submap_id,
+            "is_new_submap": bool(is_new_submap),
+            "new_pts_num": int(new_pts_num),
+            "total_gaussians": int(gaussian_model.get_size()),
+            "psnr_render": float(psnr_value),
+            "color_loss": float(current_color_loss.item()),
+            "depth_loss": float(current_depth_loss.item()),
+            "total_loss": float(current_total_loss.item()),
+            "optimization_time": float(opt_dict["optimization_time"]),
+            "optimization_iter_time": float(opt_dict["optimization_iter_time"]),
+            "timing": {
+                "seeding_s": float(seeding_time),
+                "grow_s": float(grow_time),
+                "optimize_s": float(optimization_time),
+                "total_s": float(time.perf_counter() - total_start_time),
+            },
+            "counts": {
+                "sampled_candidate_points": int(seeding_sampling_stats["total_seed_candidates"]),
+                "mask_positive_points": int(seeding_sampling_stats["mask_positive_count"]),
+                "sampled_valid_points": int(seeding_sampling_stats["sampled_point_count"]),
+                "points_added": int(grow_stats["new_points_added"]),
+                "points_before_filter": int(grow_stats["new_points_before_filter"]),
+                "points_filtered_out": int(grow_stats["filtered_out_points"]),
+                "reused_points_in_frustum": int(grow_stats["reused_points_in_frustum"]),
+                "keyframes_in_window": int(opt_dict["optimization_stats"]["keyframes_in_window"]),
+                "pruned_points_mid": int(opt_dict["optimization_stats"]["pruned_points_mid"]),
+                "pruned_points_final": int(opt_dict["optimization_stats"]["pruned_points_final"]),
+            },
+            "decision": {
+                "filter_cloud": bool(filter_cloud),
+                "is_new_submap": bool(is_new_submap),
+            },
+            "optimization_stats": opt_dict["optimization_stats"],
+            "seeding_mask": summarize_boolean_mask(seeding_mask > 0),
+            "seeding_components": {**seeding_stats, **seeding_sampling_stats},
+            "depth_residual": summarize_numeric_array(depth_residual),
+            "rgb_residual": summarize_numeric_array(rgb_residual),
+            "mapping_vis_path": str(self.logger.output_path / "mapping_vis" / f"{frame_id:04d}_{max_iterations:04d}.jpg"),
+        }
+        keyframe_metrics.update(
+            summarize_gaussian_params(
+                gaussian_model.get_xyz(), gaussian_model._opacity, gaussian_model._scaling
+            )
+        )
+        self.logger.log_keyframe_metrics(keyframe_metrics)
         return opt_dict

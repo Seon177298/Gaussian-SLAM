@@ -10,10 +10,35 @@ import wandb
 
 class Logger(object):
 
-    def __init__(self, output_path: Union[Path, str], use_wandb=False) -> None:
+    def __init__(self, output_path: Union[Path, str], use_wandb=False, analysis_store=None) -> None:
         self.output_path = Path(output_path)
         (self.output_path / "mapping_vis").mkdir(exist_ok=True, parents=True)
         self.use_wandb = use_wandb
+        self.analysis_store = analysis_store
+
+    def log_frame_metrics(self, payload: dict) -> None:
+        if self.analysis_store is not None:
+            self.analysis_store.emit_frame(payload)
+
+    def log_observation_metrics(self, payload: dict) -> None:
+        if self.analysis_store is not None:
+            self.analysis_store.emit_observation(payload)
+
+    def log_keyframe_metrics(self, payload: dict) -> None:
+        if self.analysis_store is not None:
+            self.analysis_store.emit_keyframe(payload)
+
+    def log_submap_metrics(self, payload: dict) -> None:
+        if self.analysis_store is not None:
+            self.analysis_store.emit_submap(payload)
+
+    def log_pair_metrics(self, payload: dict) -> None:
+        if self.analysis_store is not None:
+            self.analysis_store.emit_pair(payload)
+
+    def log_correction_metrics(self, payload: dict) -> None:
+        if self.analysis_store is not None:
+            self.analysis_store.emit_correction(payload)
 
     def log_tracking_iteration(self, frame_id, cur_pose, gt_quat, gt_trans, total_loss,
                                color_loss, depth_loss, iter, num_iters,

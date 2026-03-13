@@ -1,0 +1,22 @@
+inherit_from: /home/ada6k4_01/project/slam/research_repos/Gaussian-SLAM/configs/TUM_RGBD/stage2_freiburg3_walking_halfsphere_policy_motion.yaml
+
+project_name: "Gaussian_SLAM_stage2_f3_walking_halfsphere_motion_overlap_legacy"
+
+data:
+  output_path: /home/ada6k4_01/project/slam/research_repos/Gaussian-SLAM/output/TUM_RGBD/stage2/f3_walking_halfsphere/motion_overlap_legacy
+
+global_consistency:
+  mode: log_only
+  candidate_source: aabb_overlap
+  decision_mode: legacy
+  top_k: 5
+  min_submap_gap: 2
+  max_anchor_distance: 10.0
+  min_overlap_ratio: 0.05
+  overlap_weight: 0.7
+  score_threshold: 0.3
+  min_fitness: 0.25
+  icp_distance_threshold: 0.2
+  max_points: 3000
+  apply_policy: motion_overlap_legacy
+  save_corrections: true
